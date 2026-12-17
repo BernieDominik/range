@@ -50,7 +50,7 @@
     <div class="score" id="score">0</div>
     <div class="best" id="best"></div>
   </div>
-  <div class="hint" id="hint">Pull back from the bow, then let go.</div>
+    <div class="hint" id="hint">The far light pays three. It moves.</div>
   <script>
     const canvas = document.getElementById("c");
     const ctx = canvas.getContext("2d", { alpha: false });
@@ -66,7 +66,8 @@
     let w = 0, h = 0, dpr = 1;
     let bow = { x: 0, y: 0 };
     let ground = 0;
-    let target = { x: 0, y: 0, r: 26 };
+    let lanterns = [];
+    let clock = 0;
     let wind = 0;
     let score = 0;
     let best = Number(sessionStorage.getItem("range-best") || 0);
@@ -88,7 +89,7 @@
       bow.x = Math.max(96, w * 0.16);
       bow.y = h * 0.62;
       ground = h * 0.78;
-      placeTarget(true);
+      placeLanterns();
       if (flakes.length === 0) {
         for (let i = 0; i < 36; i++) {
           flakes.push({
@@ -100,12 +101,32 @@
       }
     }
 
-    function placeTarget(first) {
-      const reach = Math.min(w * 0.42, 460) + score * 28;
-      target.x = Math.min(w - 70, bow.x + reach);
-      const drift = first ? 0 : Math.sin(score * 1.7) * 34;
-      target.y = h * 0.56 + drift;
-      target.r = Math.max(16, 30 - score * 0.6);
+    function placeLanterns() {
+      const near = Math.min(w * 0.30, 320);
+      const far = Math.min(w * 0.55, 640) + score * 18;
+      lanterns = [
+        {
+          baseX: bow.x + near,
+          baseY: h * 0.60,
+          r: 32,
+          points: 1,
+          sway: 0
+        },
+        {
+          baseX: Math.min(w - 64, bow.x + far),
+          baseY: h * 0.46 + Math.sin(score) * 24,
+          r: Math.max(14, 20 - score * 0.3),
+          points: 3,
+          sway: 28 + score * 3
+        }
+      ];
+    }
+
+    function lanternAt(L) {
+      return {
+        x: L.baseX,
+        y: L.baseY + Math.sin(clock * 1.15 + L.baseX * 0.01) * L.sway
+      };
     }
 
     function retargetWind() {
@@ -157,7 +178,8 @@
       let vx = v.x;
       let vy = v.y;
       const dt = 0.045;
-      for (let i = 0; i < 18; i++) {
+      const steps = Math.max(7, 18 - score);
+      for (let i = 0; i < steps; i++) {
         vx += wind * dt;
         vy += GRAV * dt;
         px += vx * dt;
@@ -178,20 +200,20 @@
       tone(180, 0.12, "triangle", 0.04);
     }
 
-    function stick(hit) {
+    function stick(hit, pts, pos) {
       phase = "landed";
       if (hit) {
-        score += 1;
+        score += pts;
         scoreEl.textContent = String(score);
         if (score > best) {
           best = score;
           sessionStorage.setItem("range-best", String(best));
           bestEl.textContent = "Best " + best;
         }
-        rings.push({ x: target.x, y: target.y, t: 0 });
-        flash = 1;
-        tone(520, 0.18, "sine", 0.05);
-        placeTarget(false);
+        rings.push({ x: pos.x, y: pos.y, t: 0, r: pos.r });
+        flash = pts > 1 ? 1 : 0.45;
+        tone(pts > 1 ? 640 : 520, 0.18, "sine", 0.05);
+        placeLanterns();
         retargetWind();
         setTimeout(() => {
           if (phase === "landed") {
@@ -211,12 +233,13 @@
       arrow = null;
       phase = "ready";
       pull = null;
-      placeTarget(true);
+      placeLanterns();
       retargetWind();
-      hintEl.textContent = "Pull back from the bow, then let go.";
+      hintEl.textContent = "The far light pays three. It moves.";
     }
 
     function frame(dt) {
+      clock += dt;
       if (arrow && phase === "flying") {
         const ox = arrow.x;
         const oy = arrow.y;
@@ -224,11 +247,22 @@
         arrow.vy += GRAV * dt;
         arrow.x += arrow.vx * dt;
         arrow.y += arrow.vy * dt;
-        const near = Math.hypot(arrow.x - target.x, arrow.y - target.y) < target.r + 6;
-        const crossed = distSeg(target.x, target.y, ox, oy, arrow.x, arrow.y) < target.r;
-        if (!arrow.hit && (near || crossed) && arrow.x > bow.x + 40) {
+        let struck = null;
+        if (arrow.x > bow.x + 40) {
+          for (const L of lanterns) {
+            const p = lanternAt(L);
+            const near = Math.hypot(arrow.x - p.x, arrow.y - p.y);
+            const crossed = distSeg(p.x, p.y, ox, oy, arrow.x, arrow.y);
+            if (near < L.r + 4 || crossed < L.r) {
+              const bull = Math.min(near, crossed) < L.r * 0.42;
+              const pts = L.points * (bull ? 2 : 1);
+              if (!struck || pts > struck.pts) struck = { pts, x: p.x, y: p.y, r: L.r };
+            }
+          }
+        }
+        if (!arrow.hit && struck) {
           arrow.hit = true;
-          stick(true);
+          stick(true, struck.pts, struck);
         } else if (arrow.y > ground || arrow.x > w + 40 || arrow.x < -40) {
           stick(false);
         }
@@ -267,32 +301,36 @@
       }
       ctx.globalAlpha = 1;
 
-      const glow = ctx.createRadialGradient(target.x, target.y, 0, target.x, target.y, 90 + flash * 40);
-      glow.addColorStop(0, "rgba(255, 186, 110, " + (0.45 + flash * 0.4) + ")");
-      glow.addColorStop(1, "rgba(255, 186, 110, 0)");
-      ctx.fillStyle = glow;
-      ctx.beginPath();
-      ctx.arc(target.x, target.y, 90, 0, Math.PI * 2);
-      ctx.fill();
-
-      ctx.strokeStyle = "rgba(243, 232, 214, 0.85)";
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.arc(target.x, target.y, target.r, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.arc(target.x, target.y, target.r * 0.45, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.fillStyle = "#f2c48a";
-      ctx.beginPath();
-      ctx.arc(target.x, target.y, 3.5, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.font = "13px Iowan Old Style, Palatino, Georgia, serif";
+      ctx.textAlign = "center";
+      for (const L of lanterns) {
+        const p = lanternAt(L);
+        const glow = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, L.points === 3 ? 70 : 48);
+        const hot = L.points === 3 ? "255, 150, 80" : "255, 210, 160";
+        glow.addColorStop(0, "rgba(" + hot + ", " + (L.points === 3 ? 0.55 : 0.35) + ")");
+        glow.addColorStop(1, "rgba(" + hot + ", 0)");
+        ctx.fillStyle = glow;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, L.points === 3 ? 70 : 48, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = "rgba(243, 232, 214, 0.85)";
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, L.r, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.fillStyle = L.points === 3 ? "#ffb15a" : "#f2c48a";
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, 3.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "rgba(231, 225, 214, 0.8)";
+        ctx.fillText(String(L.points), p.x, p.y + L.r + 16);
+      }
 
       for (const r of rings) {
         ctx.strokeStyle = "rgba(242, 196, 138, " + (1 - r.t / 0.7) + ")";
         ctx.lineWidth = 1;
         ctx.beginPath();
-        ctx.arc(r.x, r.y, target.r + r.t * 46, 0, Math.PI * 2);
+        ctx.arc(r.x, r.y, (r.r || 20) + r.t * 46, 0, Math.PI * 2);
         ctx.stroke();
       }
 
