@@ -1,0 +1,413 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Range</title>
+  <style>
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: #141a22;
+      color: #e7e1d6;
+      font-family: "Iowan Old Style", Palatino, Georgia, serif;
+      overflow: hidden;
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    canvas { display: block; width: 100%; height: 100%; cursor: crosshair; }
+    .hud {
+      position: fixed;
+      left: 28px;
+      top: 22px;
+      pointer-events: none;
+      line-height: 1;
+    }
+    .hud .score { font-size: 28px; }
+    .hud .best {
+      margin-top: 6px;
+      font-size: 13px;
+      font-style: italic;
+      color: rgba(231, 225, 214, 0.55);
+    }
+    .hint {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 26px;
+      text-align: center;
+      pointer-events: none;
+      font-size: 15px;
+      font-style: italic;
+      color: rgba(231, 225, 214, 0.7);
+    }
+  </style>
+</head>
+<body>
+  <canvas id="c"></canvas>
+  <div class="hud">
+    <div class="score" id="score">0</div>
+    <div class="best" id="best"></div>
+  </div>
+  <div class="hint" id="hint">Pull back from the bow, then let go.</div>
+  <script>
+    const canvas = document.getElementById("c");
+    const ctx = canvas.getContext("2d", { alpha: false });
+    const scoreEl = document.getElementById("score");
+    const bestEl = document.getElementById("best");
+    const hintEl = document.getElementById("hint");
+
+    const GRAV = 980;
+    const SCALE = 6.4;
+    const MIN_PULL = 28;
+    const MAX_PULL = 168;
+
+    let w = 0, h = 0, dpr = 1;
+    let bow = { x: 0, y: 0 };
+    let ground = 0;
+    let target = { x: 0, y: 0, r: 26 };
+    let wind = 0;
+    let score = 0;
+    let best = Number(sessionStorage.getItem("range-best") || 0);
+    let phase = "ready";
+    let pull = null;
+    let arrow = null;
+    let rings = [];
+    let flakes = [];
+    let audioCtx = null;
+    let flash = 0;
+
+    function resize() {
+      dpr = Math.min(devicePixelRatio || 1, 2);
+      w = innerWidth;
+      h = innerHeight;
+      canvas.width = Math.floor(w * dpr);
+      canvas.height = Math.floor(h * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      bow.x = Math.max(96, w * 0.16);
+      bow.y = h * 0.62;
+      ground = h * 0.78;
+      placeTarget(true);
+      if (flakes.length === 0) {
+        for (let i = 0; i < 36; i++) {
+          flakes.push({
+            x: Math.random() * w,
+            y: Math.random() * h,
+            z: 0.4 + Math.random() * 1.1
+          });
+        }
+      }
+    }
+
+    function placeTarget(first) {
+      const reach = Math.min(w * 0.42, 460) + score * 28;
+      target.x = Math.min(w - 70, bow.x + reach);
+      const drift = first ? 0 : Math.sin(score * 1.7) * 34;
+      target.y = h * 0.56 + drift;
+      target.r = Math.max(16, 30 - score * 0.6);
+    }
+
+    function retargetWind() {
+      const span = 18 + score * 4;
+      wind = (Math.random() * 2 - 1) * span;
+    }
+
+    function tone(freq, dur, type, gain) {
+      if (!audioCtx) return;
+      const o = audioCtx.createOscillator();
+      const g = audioCtx.createGain();
+      o.type = type;
+      o.frequency.setValueAtTime(freq, audioCtx.currentTime);
+      g.gain.setValueAtTime(gain, audioCtx.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + dur);
+      o.connect(g);
+      g.connect(audioCtx.destination);
+      o.start();
+      o.stop(audioCtx.currentTime + dur);
+    }
+
+    function ensureAudio() {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      if (!audioCtx) audioCtx = new AC();
+      if (audioCtx.state === "suspended") audioCtx.resume();
+    }
+
+    function aimVector() {
+      if (!pull) return null;
+      const dx = bow.x - pull.x;
+      const dy = bow.y - pull.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist < 1) return null;
+      const power = Math.min(MAX_PULL, dist);
+      return {
+        x: (dx / dist) * power * SCALE,
+        y: (dy / dist) * power * SCALE,
+        power
+      };
+    }
+
+    function preview() {
+      const v = aimVector();
+      if (!v || v.power < MIN_PULL) return [];
+      const dots = [];
+      let px = bow.x;
+      let py = bow.y;
+      let vx = v.x;
+      let vy = v.y;
+      const dt = 0.045;
+      for (let i = 0; i < 18; i++) {
+        vx += wind * dt;
+        vy += GRAV * dt;
+        px += vx * dt;
+        py += vy * dt;
+        if (i % 2 === 0) dots.push({ x: px, y: py });
+        if (py > ground) break;
+      }
+      return dots;
+    }
+
+    function loose() {
+      const v = aimVector();
+      pull = null;
+      if (!v || v.power < MIN_PULL) return;
+      arrow = { x: bow.x, y: bow.y, vx: v.x, vy: v.y, hit: false };
+      phase = "flying";
+      hintEl.textContent = "";
+      tone(180, 0.12, "triangle", 0.04);
+    }
+
+    function stick(hit) {
+      phase = "landed";
+      if (hit) {
+        score += 1;
+        scoreEl.textContent = String(score);
+        if (score > best) {
+          best = score;
+          sessionStorage.setItem("range-best", String(best));
+          bestEl.textContent = "Best " + best;
+        }
+        rings.push({ x: target.x, y: target.y, t: 0 });
+        flash = 1;
+        tone(520, 0.18, "sine", 0.05);
+        placeTarget(false);
+        retargetWind();
+        setTimeout(() => {
+          if (phase === "landed") {
+            arrow = null;
+            phase = "ready";
+          }
+        }, 280);
+      } else {
+        tone(90, 0.22, "sine", 0.04);
+        hintEl.textContent = "Click to shoot again.";
+      }
+    }
+
+    function resetRun() {
+      score = 0;
+      scoreEl.textContent = "0";
+      arrow = null;
+      phase = "ready";
+      pull = null;
+      placeTarget(true);
+      retargetWind();
+      hintEl.textContent = "Pull back from the bow, then let go.";
+    }
+
+    function frame(dt) {
+      if (arrow && phase === "flying") {
+        const ox = arrow.x;
+        const oy = arrow.y;
+        arrow.vx += wind * dt;
+        arrow.vy += GRAV * dt;
+        arrow.x += arrow.vx * dt;
+        arrow.y += arrow.vy * dt;
+        const near = Math.hypot(arrow.x - target.x, arrow.y - target.y) < target.r + 6;
+        const crossed = distSeg(target.x, target.y, ox, oy, arrow.x, arrow.y) < target.r;
+        if (!arrow.hit && (near || crossed) && arrow.x > bow.x + 40) {
+          arrow.hit = true;
+          stick(true);
+        } else if (arrow.y > ground || arrow.x > w + 40 || arrow.x < -40) {
+          stick(false);
+        }
+      }
+
+      for (const f of flakes) {
+        f.x += wind * 0.35 * f.z * dt + 8 * f.z * dt;
+        f.y += 18 * f.z * dt;
+        if (f.x > w) f.x -= w;
+        if (f.x < 0) f.x += w;
+        if (f.y > h) f.y = 0;
+      }
+      rings = rings.filter((r) => (r.t += dt) < 0.7);
+      if (flash > 0) flash = Math.max(0, flash - dt * 1.6);
+
+      const sky = ctx.createLinearGradient(0, 0, 0, ground);
+      sky.addColorStop(0, "#1a2230");
+      sky.addColorStop(0.72, "#243044");
+      sky.addColorStop(1, "#3a342c");
+      ctx.fillStyle = sky;
+      ctx.fillRect(0, 0, w, h);
+
+      ctx.fillStyle = "#12171f";
+      ctx.fillRect(0, ground, w, h - ground);
+      ctx.strokeStyle = "rgba(231, 225, 214, 0.28)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, ground);
+      ctx.lineTo(w, ground);
+      ctx.stroke();
+
+      for (const f of flakes) {
+        ctx.globalAlpha = 0.25 + f.z * 0.2;
+        ctx.fillStyle = "#d9e2ea";
+        ctx.fillRect(f.x, f.y, 1.2, 1.2);
+      }
+      ctx.globalAlpha = 1;
+
+      const glow = ctx.createRadialGradient(target.x, target.y, 0, target.x, target.y, 90 + flash * 40);
+      glow.addColorStop(0, "rgba(255, 186, 110, " + (0.45 + flash * 0.4) + ")");
+      glow.addColorStop(1, "rgba(255, 186, 110, 0)");
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.arc(target.x, target.y, 90, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = "rgba(243, 232, 214, 0.85)";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(target.x, target.y, target.r, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(target.x, target.y, target.r * 0.45, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.fillStyle = "#f2c48a";
+      ctx.beginPath();
+      ctx.arc(target.x, target.y, 3.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      for (const r of rings) {
+        ctx.strokeStyle = "rgba(242, 196, 138, " + (1 - r.t / 0.7) + ")";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.arc(r.x, r.y, target.r + r.t * 46, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      const nock = pull || { x: bow.x - 10, y: bow.y };
+      const topY = bow.y - 58;
+      const botY = bow.y + 58;
+      ctx.strokeStyle = "#e7e1d6";
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(bow.x, topY);
+      ctx.quadraticCurveTo(bow.x + 34, bow.y, bow.x, botY);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(bow.x, topY);
+      ctx.lineTo(nock.x, nock.y);
+      ctx.lineTo(bow.x, botY);
+      ctx.stroke();
+      if (pull && arrow === null) {
+        const ang = Math.atan2(bow.y - nock.y, bow.x - nock.x);
+        ctx.save();
+        ctx.translate(nock.x, nock.y);
+        ctx.rotate(ang);
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.lineTo(22, 0);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      const dots = phase === "ready" ? preview() : [];
+      ctx.fillStyle = "rgba(231, 225, 214, 0.45)";
+      for (const d of dots) {
+        ctx.beginPath();
+        ctx.arc(d.x, d.y, 1.4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      if (arrow) {
+        const ang = Math.atan2(arrow.vy, arrow.vx);
+        ctx.save();
+        ctx.translate(arrow.x, arrow.y);
+        ctx.rotate(ang);
+        ctx.strokeStyle = "#f4efe6";
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(-16, 0);
+        ctx.lineTo(8, 0);
+        ctx.stroke();
+        ctx.fillStyle = "#f2c48a";
+        ctx.beginPath();
+        ctx.moveTo(8, 0);
+        ctx.lineTo(2, -2.2);
+        ctx.lineTo(2, 2.2);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      if (Math.abs(wind) > 8) {
+        const dir = Math.sign(wind);
+        ctx.strokeStyle = "rgba(231, 225, 214, 0.35)";
+        ctx.lineWidth = 1;
+        const ox = w - 64;
+        const oy = 36;
+        for (let i = 0; i < 3; i++) {
+          ctx.beginPath();
+          ctx.moveTo(ox, oy + i * 6);
+          ctx.lineTo(ox + dir * (10 + Math.min(22, Math.abs(wind) * 0.35)), oy + i * 6);
+          ctx.stroke();
+        }
+      }
+    }
+
+    function distSeg(px, py, ax, ay, bx, by) {
+      const abx = bx - ax;
+      const aby = by - ay;
+      const den = abx * abx + aby * aby || 1;
+      let t = ((px - ax) * abx + (py - ay) * aby) / den;
+      t = Math.max(0, Math.min(1, t));
+      return Math.hypot(px - (ax + abx * t), py - (ay + aby * t));
+    }
+
+    let last = performance.now();
+    function loop(now) {
+      const dt = Math.min(0.033, (now - last) / 1000);
+      last = now;
+      frame(dt);
+      requestAnimationFrame(loop);
+    }
+
+    function down(e) {
+      ensureAudio();
+      if (phase === "landed" && hintEl.textContent) {
+        resetRun();
+        return;
+      }
+      if (phase !== "ready") return;
+      pull = { x: Math.min(bow.x - 12, e.clientX), y: e.clientY };
+    }
+    function move(e) {
+      if (phase === "ready" && pull) pull = { x: Math.min(bow.x - 12, e.clientX), y: e.clientY };
+    }
+    function up() {
+      if (phase === "ready" && pull) loose();
+    }
+
+    window.addEventListener("resize", resize);
+    window.addEventListener("pointerdown", down);
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", up);
+
+    if (best) bestEl.textContent = "Best " + best;
+    resize();
+    retargetWind();
+    requestAnimationFrame(loop);
+  </script>
+</body>
+</html>
